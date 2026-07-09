@@ -358,7 +358,20 @@ class ModelWrapper(LightningModule):
                 self.global_step,
                 context_feature=context_feature
             )
-        
+
+        stream_stats = getattr(self.encoder, "last_stream_stats", None)
+        if stream_stats:
+            (scene,) = batch["scene"]
+            print(
+                f"[stream] {scene}: windows={stream_stats['n_windows']} "
+                f"gs_count={stream_stats['gs_count']} "
+                f"matched={stream_stats['matched']} "
+                f"spawned={stream_stats['spawned']} "
+                f"vetoed={stream_stats['vetoed']} "
+                f"r_w={[round(r, 4) for r in stream_stats['r_w']]} "
+                f"sim3_scale={[round(s, 4) for s in stream_stats['sim3_scale']]}"
+            )
+
         if self.test_cfg.visualize_gaussian_token>=0:
             num_heads = self.encoder.gmae_decoder.layers[0][0].heads
             gaussian_token_idx = self.test_cfg.visualize_gaussian_token
