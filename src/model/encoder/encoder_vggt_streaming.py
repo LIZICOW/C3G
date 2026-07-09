@@ -36,6 +36,7 @@ from .streaming.fuse import TokenFuseNet, grad_scale
 from .streaming.global_cloud import GlobalCloud
 from .streaming.matching import (
     match_local_to_global,
+    nn_spacing,
     project_points,
     spawn_veto_mask,
     visibility_mask,
@@ -53,9 +54,12 @@ class StreamingCfg:
     # 1-D scale is estimated from overlap pointmaps. pm: full 7-DoF Umeyama on
     # overlap pointmaps (pose-free, needed for camera_source=vggt).
     alignment_source: Literal["gt", "pm"] = "gt"
-    match_radius_k: float = 3.0
-    match_radius_min: float = 1e-3
-    match_radius_max: float = 0.05
+    # Match radius = k * (local GS's nearest-sibling distance): a local GS is a
+    # duplicate of a global GS only if that global GS is nearer than the local
+    # cloud's own spacing. Self-calibrating w.r.t. scene scale.
+    match_radius_k: float = 1.0
+    match_radius_min: float = 0.0
+    match_radius_max: float = 1.0e8
     refine_alpha_threshold: float = 0.05
     spawn_alpha_threshold: float = 0.3
     spawn_depth_rel_threshold: float = 0.1
@@ -254,8 +258,10 @@ class EncoderVGGTStreaming(EncoderVGGT):
             out = self._forward_window(context["image"][:, start:end], global_step)
             vis_depth_full[:, start:end] = out["vis_depth"]
 
-            # Per-window GS-vs-pointmap scale ratio r_w (per batch element).
+            # Per-window GS-vs-pointmap scale ratio r_w and the local cloud's
+            # identity-pose render (reused for direct scale estimation).
             r_ws = []
+            id_renders = []
             for b_idx in range(b):
                 identity = torch.eye(4, device=device).unsqueeze(0)
                 alpha0, depth0 = self._render_gating(
@@ -268,6 +274,7 @@ class EncoderVGGTStreaming(EncoderVGGT):
                     covariances=out["covariances"][b_idx],
                     opacities=out["opacities"][b_idx],
                 )
+                id_renders.append((alpha0[0], depth0[0]))
                 r_ws.append(
                     estimate_window_scale_ratio(
                         depth0[0],
@@ -315,6 +322,7 @@ class EncoderVGGTStreaming(EncoderVGGT):
                         context,
                         (h, w),
                         r_ws[b_idx],
+                        id_renders[b_idx],
                         global_step,
                         n_windows,
                         stats,
@@ -354,6 +362,7 @@ class EncoderVGGTStreaming(EncoderVGGT):
         context: dict,
         image_shape: tuple[int, int],
         r_w: Tensor,
+        local_id_render: tuple[Tensor, Tensor],
         global_step: int,
         n_windows: int,
         stats: dict,
@@ -368,22 +377,45 @@ class EncoderVGGTStreaming(EncoderVGGT):
             # Rotation/translation from the GT pose of the window's first view
             # (global space ~= GT-normalized space, the same assumption
             # camera_source=gt already makes); only the window's scale is
-            # unknown and estimated from pixel-aligned overlap pointmaps.
+            # unknown. Primary estimate: render the GLOBAL cloud from that same
+            # physical viewpoint and take the median of pixel-aligned depth
+            # ratios against the local cloud's identity render — one direct,
+            # drift-correcting measurement in GS space (no pointmap chain).
             E = context["extrinsics"][b_idx, start]
-            conf_prod = (
-                prev_out["conf"][b_idx, prev_local] * out["conf"][b_idx, cur_local]
-            ).reshape(-1)
-            m = min(scfg.umeyama_top_m, conf_prod.shape[0])
-            _, sel = torch.topk(conf_prod, m)
-            pm_prev_sel = prev_out["pointmaps"][b_idx, prev_local].reshape(-1, 3)[sel]
-            pm_cur_sel = out["pointmaps"][b_idx, cur_local].reshape(-1, 3)[sel]
-            lam = estimate_scale_to_global(
-                transforms[b_idx].apply_points(pm_prev_sel),
-                pm_cur_sel,
-                E[:3, 3],
+            alpha_l0, depth_l0 = local_id_render
+            alpha_g, depth_g = self._render_gating(
+                E.unsqueeze(0),
+                context["intrinsics"][b_idx, start : start + 1],
+                context["near"][b_idx, start : start + 1],
+                context["far"][b_idx, start : start + 1],
+                image_shape,
+                means=cloud.means.detach(),
+                covariances=cloud.covariances.detach(),
+                opacities=cloud.opacities.detach(),
             )
-            T_cur = Sim3(s=lam, R=E[:3, :3].clone(), t=E[:3, 3].clone())
-            sim_scale_stat = float(lam)
+            both = (alpha_g[0] > 0.5) & (alpha_l0 > 0.5)
+            if both.sum() >= 256:
+                a_s = (
+                    (depth_g[0][both] / alpha_g[0][both].clamp_min(1e-6))
+                    / (depth_l0[both] / alpha_l0[both].clamp_min(1e-6))
+                ).median()
+            else:
+                # Fallback: 1-D scale from pixel-aligned overlap pointmaps.
+                conf_prod = (
+                    prev_out["conf"][b_idx, prev_local] * out["conf"][b_idx, cur_local]
+                ).reshape(-1)
+                m = min(scfg.umeyama_top_m, conf_prod.shape[0])
+                _, sel = torch.topk(conf_prod, m)
+                pm_prev_sel = prev_out["pointmaps"][b_idx, prev_local].reshape(-1, 3)[sel]
+                pm_cur_sel = out["pointmaps"][b_idx, cur_local].reshape(-1, 3)[sel]
+                lam = estimate_scale_to_global(
+                    transforms[b_idx].apply_points(pm_prev_sel),
+                    pm_cur_sel,
+                    E[:3, 3],
+                )
+                a_s = lam / r_w.clamp_min(1e-12)
+            T_cur = Sim3(s=a_s * r_w, R=E[:3, :3].clone(), t=E[:3, 3].clone())
+            sim_scale_stat = float(a_s)
         else:
             sim = align_from_overlap(
                 prev_out["pointmaps"][b_idx, prev_local],
@@ -456,7 +488,7 @@ class EncoderVGGTStreaming(EncoderVGGT):
             alpha_maps, uv_g, valid_g, scfg.refine_alpha_threshold
         )
         radius = (
-            scfg.match_radius_k * scales_l.detach().mean(dim=-1)
+            scfg.match_radius_k * nn_spacing(means_l.detach())
         ).clamp(scfg.match_radius_min, scfg.match_radius_max)
         match = match_local_to_global(
             means_l.detach(), cloud.means.detach(), vis_g, radius

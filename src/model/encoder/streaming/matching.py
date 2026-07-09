@@ -48,6 +48,14 @@ def sample_maps(
     return flat.gather(1, y * w + x)
 
 
+def nn_spacing(means: Float[Tensor, "n 3"]) -> Float[Tensor, " n"]:
+    """Distance of each point to its nearest sibling — the cloud's own spacing,
+    used as the self-calibrating match radius scale."""
+    d = torch.cdist(means, means)
+    d.fill_diagonal_(float("inf"))
+    return d.min(dim=1).values
+
+
 def visibility_mask(
     alpha_maps: Float[Tensor, "v h w"],
     uv: Float[Tensor, "v n 2"],
