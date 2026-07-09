@@ -361,15 +361,18 @@ class ModelWrapper(LightningModule):
 
         stream_stats = getattr(self.encoder, "last_stream_stats", None)
         if stream_stats:
-            (scene,) = batch["scene"]
+            (scene_name,) = batch["scene"]
+            if not hasattr(self, "stream_stats_log"):
+                self.stream_stats_log = []
+            self.stream_stats_log.append({"scene": scene_name, **stream_stats})
             print(
-                f"[stream] {scene}: windows={stream_stats['n_windows']} "
-                f"gs_count={stream_stats['gs_count']} "
+                f"[stream] {scene_name}: windows={stream_stats['n_windows']} "
+                f"gs={stream_stats['gs_count']} "
                 f"matched={stream_stats['matched']} "
                 f"spawned={stream_stats['spawned']} "
                 f"vetoed={stream_stats['vetoed']} "
-                f"r_w={[round(r, 4) for r in stream_stats['r_w']]} "
-                f"sim3_scale={[round(s, 4) for s in stream_stats['sim3_scale']]}"
+                f"r_w={[round(x, 3) for x in stream_stats['r_w']]} "
+                f"sim3_s={[round(x, 3) for x in stream_stats['sim3_scale']]}"
             )
 
         if self.test_cfg.visualize_gaussian_token>=0:
@@ -721,6 +724,30 @@ class ModelWrapper(LightningModule):
             self.test_cfg.output_path / name / "peak_memory.json"
         )
         self.benchmarker.summarize()
+
+        if getattr(self, "stream_stats_log", None):
+            import json
+
+            logs = self.stream_stats_log
+            n_gauss = self.encoder.cfg.num_gaussians
+            matched_frac = [
+                m / n_gauss for s in logs for m in s["matched"][1:]
+            ]
+            r_w_cv = []
+            for s in logs:
+                r = torch.tensor(s["r_w"])
+                if len(r) > 1 and r.mean() > 0:
+                    r_w_cv.append(float(r.std() / r.mean()))
+            final_gs = [s["gs_count"][-1] for s in logs]
+            print(
+                f"[stream summary] scenes={len(logs)} "
+                f"matched_frac mean={sum(matched_frac)/max(len(matched_frac),1):.3f} "
+                f"r_w cv mean={sum(r_w_cv)/max(len(r_w_cv),1):.3f} "
+                f"final_gs mean={sum(final_gs)/len(final_gs):.0f} "
+                f"(={sum(final_gs)/len(final_gs)/n_gauss:.2f}x window)"
+            )
+            with open(self.test_cfg.output_path / name / "stream_stats.json", "w") as f:
+                json.dump(logs, f, indent=1)
 
     @rank_zero_only
     def validation_step(self, batch, batch_idx, dataloader_idx=0):
