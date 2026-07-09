@@ -27,6 +27,7 @@ from .streaming.alignment import (
     Sim3,
     align_from_cameras,
     align_from_overlap,
+    estimate_scale_to_global,
     estimate_window_scale_ratio,
     mat_to_quat_xyzw,
     quat_multiply,
@@ -47,6 +48,11 @@ class StreamingCfg:
     overlap: int = 2
     fuse_mode: Literal["learned", "fixed", "old_only"] = "learned"
     camera_source: Literal["gt", "vggt"] = "gt"
+    # gt: rotation/translation from GT extrinsics of the window's first view
+    # (consistent with camera_source=gt, which already trusts GT poses), only a
+    # 1-D scale is estimated from overlap pointmaps. pm: full 7-DoF Umeyama on
+    # overlap pointmaps (pose-free, needed for camera_source=vggt).
+    alignment_source: Literal["gt", "pm"] = "gt"
     match_radius_k: float = 3.0
     match_radius_min: float = 1e-3
     match_radius_max: float = 0.05
@@ -358,31 +364,53 @@ class EncoderVGGTStreaming(EncoderVGGT):
         # --- Sim(3): current PM space -> global -------------------------------
         cur_local = [i - start for i in ov_idx]
         prev_local = [i - prev_start for i in ov_idx]
-        sim = align_from_overlap(
-            prev_out["pointmaps"][b_idx, prev_local],
-            prev_out["conf"][b_idx, prev_local],
-            out["pointmaps"][b_idx, cur_local],
-            out["conf"][b_idx, cur_local],
-            top_m=scfg.umeyama_top_m,
-        )
-        bad = (
-            not torch.isfinite(sim.s)
-            or not torch.isfinite(sim.R).all()
-            or not torch.isfinite(sim.t).all()
-            or sim.s < 1e-3
-            or sim.s > 1e3
-        )
-        if bad and out["cameras_c2w"] is not None:
-            sim = align_from_cameras(
-                prev_out["cameras_c2w"][b_idx, prev_local],
-                out["cameras_c2w"][b_idx, cur_local],
-                prev_out["pointmaps"][b_idx, prev_local, ..., 2].median(),
-                out["pointmaps"][b_idx, cur_local, ..., 2].median(),
+        if scfg.alignment_source == "gt":
+            # Rotation/translation from the GT pose of the window's first view
+            # (global space ~= GT-normalized space, the same assumption
+            # camera_source=gt already makes); only the window's scale is
+            # unknown and estimated from pixel-aligned overlap pointmaps.
+            E = context["extrinsics"][b_idx, start]
+            conf_prod = (
+                prev_out["conf"][b_idx, prev_local] * out["conf"][b_idx, cur_local]
+            ).reshape(-1)
+            m = min(scfg.umeyama_top_m, conf_prod.shape[0])
+            _, sel = torch.topk(conf_prod, m)
+            pm_prev_sel = prev_out["pointmaps"][b_idx, prev_local].reshape(-1, 3)[sel]
+            pm_cur_sel = out["pointmaps"][b_idx, cur_local].reshape(-1, 3)[sel]
+            lam = estimate_scale_to_global(
+                transforms[b_idx].apply_points(pm_prev_sel),
+                pm_cur_sel,
+                E[:3, 3],
             )
-        T_cur = transforms[b_idx].compose(sim)
+            T_cur = Sim3(s=lam, R=E[:3, :3].clone(), t=E[:3, 3].clone())
+            sim_scale_stat = float(lam)
+        else:
+            sim = align_from_overlap(
+                prev_out["pointmaps"][b_idx, prev_local],
+                prev_out["conf"][b_idx, prev_local],
+                out["pointmaps"][b_idx, cur_local],
+                out["conf"][b_idx, cur_local],
+                top_m=scfg.umeyama_top_m,
+            )
+            bad = (
+                not torch.isfinite(sim.s)
+                or not torch.isfinite(sim.R).all()
+                or not torch.isfinite(sim.t).all()
+                or sim.s < 1e-3
+                or sim.s > 1e3
+            )
+            if bad and out["cameras_c2w"] is not None:
+                sim = align_from_cameras(
+                    prev_out["cameras_c2w"][b_idx, prev_local],
+                    out["cameras_c2w"][b_idx, cur_local],
+                    prev_out["pointmaps"][b_idx, prev_local, ..., 2].median(),
+                    out["pointmaps"][b_idx, cur_local, ..., 2].median(),
+                )
+            T_cur = transforms[b_idx].compose(sim)
+            sim_scale_stat = float(sim.s)
         transforms[b_idx] = T_cur
         if b_idx == 0:
-            stats["sim3_scale"].append(float(sim.s))
+            stats["sim3_scale"].append(sim_scale_stat)
 
         # GS space of this window -> global: divide by r_w first.
         A = Sim3(s=T_cur.s / r_w.clamp_min(1e-12), R=T_cur.R, t=T_cur.t)

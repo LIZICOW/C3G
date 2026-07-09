@@ -33,6 +33,7 @@ model:
       overlap: 2
       fuse_mode: learned
       camera_source: gt
+      alignment_source: gt
       match_radius_k: 3.0
       match_radius_min: 1.0e-3
       match_radius_max: 0.05
@@ -42,6 +43,7 @@ model:
       umeyama_top_m: 8192
       per_window_loss_weight: 0.0
       trainable_redecode_head: true
+      max_windows: -1
   decoder:
     make_scale_invariant: true
     low_pass_filter: 0.3

@@ -128,16 +128,32 @@ def estimate_window_scale_ratio(
 ) -> Tensor:
     """r_w = GS units per PM unit, from the window's first view.
 
-    ``gs_depth`` is the rasterizer's unnormalized alpha-blend depth; it is
-    normalized by alpha here before the median (same-cloud comparison).
+    Median of PIXEL-ALIGNED depth ratios (not a ratio of medians computed over
+    different pixel sets, which is biased when the sparse GS render covers only
+    part of the image). ``gs_depth`` is the rasterizer's unnormalized
+    alpha-blend depth; normalized by alpha before the ratio.
     """
-    solid = gs_alpha > alpha_threshold
-    if solid.sum() < 32:
-        solid = gs_alpha > (0.5 * gs_alpha.max())
-    gs_med = (gs_depth[solid] / gs_alpha[solid].clamp_min(1e-6)).median()
-    confident = pm_conf >= pm_conf.median()
-    pm_med = pm_z[confident].clamp_min(1e-6).median()
-    return gs_med / pm_med.clamp_min(1e-12)
+    valid = (gs_alpha > alpha_threshold) & (pm_conf >= pm_conf.median()) & (pm_z > 1e-6)
+    if valid.sum() < 32:
+        valid = (gs_alpha > 0.5 * gs_alpha.max()) & (pm_z > 1e-6)
+    ratio = (gs_depth[valid] / gs_alpha[valid].clamp_min(1e-6)) / pm_z[valid]
+    return ratio.median()
+
+
+def estimate_scale_to_global(
+    pm_prev_glob: Float[Tensor, "n 3"],
+    pm_cur: Float[Tensor, "n 3"],
+    t_anchor: Float[Tensor, " 3"],
+) -> Tensor:
+    """1-D scale of the current window's PM space w.r.t. global space, given
+    known rotation/translation (GT-assisted alignment).
+
+    With X_glob = R·(s·x) + t and pixel-aligned correspondences, rotation
+    invariance gives s = ||X_glob − t|| / ||x|| per pixel; robust median.
+    """
+    num = (pm_prev_glob - t_anchor).norm(dim=-1)
+    den = pm_cur.norm(dim=-1).clamp_min(1e-9)
+    return (num / den).median()
 
 
 def align_from_overlap(
