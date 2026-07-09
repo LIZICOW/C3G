@@ -122,7 +122,8 @@ def train(cfg_dict: DictConfig):
     encoder, encoder_visualizer = get_encoder(cfg.model.encoder)
 
     # Load the encoder weights.
-    if cfg.model.encoder.pretrained_weights and cfg.mode == "train":
+    pretrained_c3g_ckpt = getattr(cfg.model.encoder, "pretrained_c3g_ckpt", "")
+    if cfg.model.encoder.pretrained_weights and (cfg.mode == "train" or pretrained_c3g_ckpt):
         weight_path = cfg.model.encoder.pretrained_weights
         ckpt_weights = torch.load(weight_path, map_location='cpu')
         if 'model' in ckpt_weights:
@@ -140,12 +141,32 @@ def train(cfg_dict: DictConfig):
                     new_ckpt[f'backbone.{key}'] = value
                 if 'point_head' in key:
                     new_ckpt[key.replace('point_head', 'dpt_head')] = value
+                if 'camera_head' in key and getattr(cfg.model.encoder, "keep_camera_head", False):
+                    new_ckpt[f'backbone.{key}'] = value
             missing_keys, unexpected_keys = encoder.load_state_dict(new_ckpt, strict=False)
             del new_ckpt
         else:
             raise ValueError(f"Invalid checkpoint format: {weight_path}")
-        
+
         del ckpt_weights
+
+    # Non-strict load of a C3G checkpoint (Lightning or raw state dict). Used by the
+    # streaming encoder, whose extra parameters make Lightning's strict ckpt_path
+    # loading fail; works in both train and test modes.
+    if pretrained_c3g_ckpt:
+        ckpt_weights = torch.load(pretrained_c3g_ckpt, map_location='cpu', weights_only=False)
+        if 'state_dict' in ckpt_weights:
+            ckpt_weights = ckpt_weights['state_dict']
+        ckpt_weights = {
+            (k[len('encoder.'):] if k.startswith('encoder.') else k): v
+            for k, v in ckpt_weights.items()
+        }
+        missing_keys, unexpected_keys = encoder.load_state_dict(ckpt_weights, strict=False)
+        print(f"[pretrained_c3g_ckpt] loaded {pretrained_c3g_ckpt}: "
+              f"{len(missing_keys)} missing, {len(unexpected_keys)} unexpected keys")
+        del ckpt_weights
+        if hasattr(encoder, "on_pretrained_loaded"):
+            encoder.on_pretrained_loaded()
 
 
 

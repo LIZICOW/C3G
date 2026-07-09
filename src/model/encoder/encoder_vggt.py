@@ -59,6 +59,8 @@ class EncoderVGGTCfg:
     gaussian_feature_dim : int = 0
     feature_dim: int = 0        ## don't setting it manually, it will be set in main.py
     different_learnable_tokens: bool = False
+    keep_camera_head: bool = False
+    pretrained_c3g_ckpt: str = ""
     
 
 class EncoderVGGT(Encoder[EncoderVGGTCfg]):
@@ -78,7 +80,11 @@ class EncoderVGGT(Encoder[EncoderVGGTCfg]):
         self.dpt_head = DPTHead(2048) if 'vggt' in cfg.backbone.name else None
         freeze_all_params([self.dpt_head])
         if hasattr(self.backbone, 'camera_head'):
-            del self.backbone.camera_head, self.backbone.point_head, self.backbone.depth_head, self.backbone.track_head
+            if cfg.keep_camera_head:
+                freeze_all_params([self.backbone.camera_head])
+                del self.backbone.point_head, self.backbone.depth_head, self.backbone.track_head
+            else:
+                del self.backbone.camera_head, self.backbone.point_head, self.backbone.depth_head, self.backbone.track_head
 
         if cfg.freeze_backbone:
             self.backbone.set_freeze('encoder')
@@ -252,7 +258,18 @@ class EncoderVGGT(Encoder[EncoderVGGTCfg]):
                 gaussians.opacities,
                 "b n srf spp -> b (n srf spp)",
             ),
-            gaussians.features if gaussians.features is not None else None
+            gaussians.features if gaussians.features is not None else None,
+            scales=rearrange(
+                gaussians.scales,
+                "b n srf spp xyz -> b (n srf spp) xyz",
+            ),
+            rotations=rearrange(
+                gaussians.rotations,
+                "b n srf spp q -> b (n srf spp) q",
+            ),
+            token_feature=decoded_tokens[:, -self.gaussian_tokens.shape[0]:].repeat_interleave(
+                self.cfg.gaussians_per_token, dim=1
+            ),
         )
 
     def get_data_shim(self) -> DataShim:

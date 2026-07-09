@@ -209,9 +209,17 @@ class ModelWrapper(LightningModule):
         # Run the model.
         visualization_dump = {}
         
-        context_feature = self.forward_foundation_model(batch['context']['image']) if self.encoder.cfg.feature_dim else None        
-        gaussians = self.encoder(batch["context"], self.global_step, visualization_dump=visualization_dump, context_feature = context_feature)        
-        
+        context_feature = self.forward_foundation_model(batch['context']['image']) if self.encoder.cfg.feature_dim else None
+        gaussians = self.encoder(batch["context"], self.global_step, visualization_dump=visualization_dump, context_feature = context_feature)
+
+        stream_stats = getattr(self.encoder, "last_stream_stats", None)
+        if stream_stats:
+            self.log("train/gs_count", stream_stats["gs_count"][-1], on_step=True, logger=True)
+            self.log("train/spawn_frac", sum(stream_stats["spawned"][1:]) / max(len(stream_stats["spawned"][1:]) * self.encoder.cfg.num_gaussians, 1), on_step=True, logger=True)
+            self.log("train/matched_frac", sum(stream_stats["matched"][1:]) / max(len(stream_stats["matched"][1:]) * self.encoder.cfg.num_gaussians, 1), on_step=True, logger=True)
+            self.log("train/fuse_gate_mean", sum(stream_stats["fuse_gate_mean"][1:]) / max(len(stream_stats["fuse_gate_mean"]) - 1, 1), on_step=True, logger=True)
+            self.log("train/means_gate_mean", sum(stream_stats["means_gate_mean"][1:]) / max(len(stream_stats["means_gate_mean"]) - 1, 1), on_step=True, logger=True)
+
         output = self.decoder.forward(
             gaussians,
             torch.cat([batch["target"]["extrinsics"],batch["context"]["extrinsics"]],dim=1),
@@ -1082,7 +1090,7 @@ class ModelWrapper(LightningModule):
             if not param.requires_grad:
                 continue
 
-            if "gaussian_param_head" in name or "intrinsic_encoder" in name or 'dpt_gs_head' in name or 'gmae' in name:
+            if "gaussian_param_head" in name or "intrinsic_encoder" in name or 'dpt_gs_head' in name or 'gmae' in name or 'fuse_net' in name:
                 new_params.append(param)
                 new_param_names.append(name)
             else:

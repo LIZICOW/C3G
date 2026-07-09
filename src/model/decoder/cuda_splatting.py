@@ -185,6 +185,88 @@ def render_cuda(
     return torch.stack(all_images), torch.stack(all_depths), feature
 
 
+def render_alpha_depth(
+    extrinsics: Float[Tensor, "batch 4 4"],
+    intrinsics: Float[Tensor, "batch 3 3"],
+    near: Float[Tensor, " batch"],
+    far: Float[Tensor, " batch"],
+    image_shape: tuple[int, int],
+    gaussian_means: Float[Tensor, "batch gaussian 3"],
+    gaussian_covariances: Float[Tensor, "batch gaussian 3 3"],
+    gaussian_opacities: Float[Tensor, "batch gaussian"],
+    scale_invariant: bool = True,
+    low_pass_filter: float = 0.3,
+) -> tuple[Float[Tensor, "batch height width"], Float[Tensor, "batch height width"]]:
+    """Gating render: alpha and depth of the cloud seen from the given cameras.
+
+    Depth is the rasterizer's alpha-blended view-space z, converted back to the input
+    (world) scale; divide by alpha before comparing against point depths.
+    """
+    if scale_invariant:
+        scale = 1 / near
+        extrinsics = extrinsics.clone()
+        extrinsics[..., :3, 3] = extrinsics[..., :3, 3] * scale[:, None]
+        gaussian_covariances = gaussian_covariances * (scale[:, None, None, None] ** 2)
+        gaussian_means = gaussian_means * scale[:, None, None]
+        depth_unscale = near
+        near = near * scale
+        far = far * scale
+    else:
+        depth_unscale = torch.ones_like(near)
+
+    b, _, _ = extrinsics.shape
+    h, w = image_shape
+
+    fov_x, fov_y = get_fov(intrinsics).unbind(dim=-1)
+    tan_fov_x = (0.5 * fov_x).tan()
+    tan_fov_y = (0.5 * fov_y).tan()
+
+    projection_matrix = get_projection_matrix(near, far, fov_x, fov_y)
+    projection_matrix = rearrange(projection_matrix, "b i j -> b j i")
+    view_matrix = rearrange(extrinsics.inverse(), "b i j -> b j i")
+    full_projection = view_matrix @ projection_matrix
+
+    background_color = torch.zeros((b, 3), dtype=torch.float32, device=extrinsics.device)
+    dummy_colors = torch.zeros_like(gaussian_means)
+
+    all_alphas = []
+    all_depths = []
+    row, col = torch.triu_indices(3, 3)
+    for i in range(b):
+        mean_gradients = torch.zeros_like(gaussian_means[i], requires_grad=True)
+        settings = GaussianRasterizationSettings(
+            image_height=h,
+            image_width=w,
+            tanfovx=tan_fov_x[i].item(),
+            tanfovy=tan_fov_y[i].item(),
+            bg=background_color[i],
+            scale_modifier=1.0,
+            viewmatrix=view_matrix[i],
+            projmatrix=full_projection[i],
+            projmatrix_raw=projection_matrix[i],
+            sh_degree=0,
+            campos=extrinsics[i, :3, 3],
+            prefiltered=False,
+            debug=False,
+            low_pass=low_pass_filter,
+        )
+        rasterizer = GaussianRasterizer(settings)
+        _, _, depth, opacity, _ = rasterizer(
+            means3D=gaussian_means[i],
+            means2D=mean_gradients,
+            shs=None,
+            colors_precomp=dummy_colors[i],
+            opacities=gaussian_opacities[i, ..., None],
+            cov3D_precomp=gaussian_covariances[i, :, row, col],
+            theta=None,
+            rho=None,
+        )
+        all_alphas.append(opacity.squeeze(0))
+        all_depths.append(depth.squeeze(0) * depth_unscale[i])
+
+    return torch.stack(all_alphas), torch.stack(all_depths)
+
+
 def render_cuda_orthographic(
     extrinsics: Float[Tensor, "batch 4 4"],
     width: Float[Tensor, " batch"],

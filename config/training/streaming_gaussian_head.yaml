@@ -1,0 +1,79 @@
+# @package _global_
+# Streaming C3G: frozen per-window C3G + trainable v1-style token fuse.
+
+defaults:
+  - /dataset@_group_.re10k: re10k
+  - override /model/encoder: noposplat
+  - override /model/encoder/backbone: croco
+  - override /loss: [mse, lpips]
+
+wandb:
+  name: re10k_streaming
+  tags: [re10k, 256x256, streaming]
+
+model:
+  encoder:
+    backbone:
+      name: vggt_multi
+    gaussian_adapter:
+      sh_degree: 0
+      clamping: -1
+    name: vggt_streaming
+    num_gaussians: 2048
+    gs_params_head_type: dpt_gs
+    pose_free: true
+    intrinsics_embed_loc: None
+    intrinsics_embed_type: None
+    pretrained_weights: './pretrained_weights/model.pt'
+    pretrained_c3g_ckpt: './pretrained_weights/gaussian_decoder_multiview.ckpt'
+    keep_camera_head: true
+    init_points: one_point
+    streaming:
+      window_size: 4
+      overlap: 2
+      fuse_mode: learned
+      camera_source: gt
+      match_radius_k: 3.0
+      match_radius_min: 1.0e-3
+      match_radius_max: 0.05
+      refine_alpha_threshold: 0.05
+      spawn_alpha_threshold: 0.3
+      spawn_depth_rel_threshold: 0.1
+      umeyama_top_m: 8192
+      per_window_loss_weight: 0.0
+      trainable_redecode_head: true
+  decoder:
+    make_scale_invariant: true
+    low_pass_filter: 0.3
+    decrease_lpf_step: -1
+
+dataset:
+  re10k:
+    view_sampler:
+      warm_up_steps: 1
+      num_context_views: 12
+      initial_min_distance_between_context_views: 45
+      initial_max_distance_between_context_views: 90
+      min_distance_between_context_views: 45
+      max_distance_between_context_views: 90
+
+optimizer:
+  lr: 2e-4
+  warm_up_steps: 500
+  backbone_lr_multiplier: 0.0
+
+data_loader:
+  train:
+    batch_size: 1
+
+train:
+  context_view_loss: true
+  random_select_context_view: false
+
+trainer:
+  max_steps: 30001
+  val_check_interval: 1000
+  accumulate_grad_batches: 1
+
+checkpointing:
+  every_n_train_steps: 5000
